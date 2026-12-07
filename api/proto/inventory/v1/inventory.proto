@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package inventory.v1;
+
+option go_package = "github.com/sankevich_sima_linux/order-tracker/api/proto/inventory/v1;inventoryv1";
+
+// Сервис склада: описывает удалённые процедуры (RPC), которые order-service вызывает у inventory-service
+service InventoryService {
+  // Проверяет остатки и атомарно резервирует товары под заказ
+  rpc CheckAndReserve(CheckAndReserveRequest) returns (CheckAndReserveResponse);
+
+  // Снимает резерв (возвращает товары в доступный остаток), например при отмене заказа или сбое дальше по цепочке
+  rpc ReleaseReservation(ReleaseReservationRequest) returns (ReleaseReservationResponse);
+}
+
+// Одна позиция товара с нужным количеством (числа 1, 2 — номера тегов в бинарном формате, их не меняем)
+message ReserveItem {
+  string product_id = 1;
+  int32  quantity   = 2; // сколько штук нужно зарезервировать или вернуть
+}
+
+// Запрос на резервирование товаров под конкретный заказ
+message CheckAndReserveRequest {
+  string               order_id = 1;
+  repeated ReserveItem items    = 2; // список позиций (repeated = массив/слайс в Go)
+}
+
+// Подробная информация по зарезервированной позиции
+message ReservedItemDetail {
+  string product_id  = 1;
+  int32  quantity    = 2;
+  int64  price_cents = 3;
+}
+
+// Ответ на запрос резервирования
+message CheckAndReserveResponse {
+  bool                        reserved = 1;
+  repeated ReservedItemDetail items    = 2; // детали зарезервированных позиций и их цены
+}
+
+// Запрос на снятие резерва по заказу
+message ReleaseReservationRequest {
+  string               order_id = 1;
+  repeated ReserveItem items    = 2; // позиции, резерв по которым нужно снять
+}
+
+// Ответ на снятие резерва
+message ReleaseReservationResponse {
+  bool released = 1; // true, если резерв успешно снят
+}
