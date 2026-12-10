@@ -53,8 +53,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	log.Printf("order-service initialized (http=%s, kafka=%v, inventory_grpc=%s)",
-		cfg.HTTPAddr, brokers, cfg.InventoryGRPCAddr)
+	log.Printf("order-service initialized (http=%s, kafka=%v, inventory_grpc=%s)", cfg.HTTPAddr, brokers, cfg.InventoryGRPCAddr)
 
 	<-ctx.Done()
 
