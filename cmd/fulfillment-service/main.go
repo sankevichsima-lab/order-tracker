@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -13,70 +11,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sankevichsima-lab/order-tracker/internal/events"
 	"github.com/sankevichsima-lab/order-tracker/internal/fulfillment"
 )
-
-// OrderItem описывает одну товарную позицию внутри заказа.
-type OrderItem struct {
-	SKU      string `json:"sku"` // SKU — артикул или уникальный код товара (например, "BOOK-101").
-	Quantity int    `json:"quantity"`
-}
-
-// OrderCreatedPayload описывает полезную нагрузку (данные) события создания заказа.
-type OrderCreatedPayload struct {
-	DealID string      `json:"deal_id,omitempty"` // DealID — идентификатор связанной сделки
-	Items  []OrderItem `json:"items"`
-}
-
-// handleOrderEvent — базовая бизнес-логика обработки события заказа.
-// На следующих шагах сюда можно подключить вызовы inventory/БД и ветвление по env.EventType.
-func handleOrderEvent(ctx context.Context, env events.Envelope) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-
-	if env.EventType != events.TopicOrderCreated {
-		log.Printf("skipping event with unexpected type: event_id=%s type=%s order_id=%s",
-			env.EventID,
-			env.EventType,
-			env.OrderID)
-		return nil
-	}
-
-	var payload OrderCreatedPayload
-	if err := json.Unmarshal(env.Payload, &payload); err != nil {
-		return fmt.Errorf("unmarshal order.created payload (event_id=%s, order_id=%s): %w",
-			env.EventID,
-			env.OrderID,
-			err)
-	}
-
-	if len(payload.Items) == 0 {
-		return fmt.Errorf("order.created payload has no items (event_id=%s, order_id=%s)",
-			env.EventID,
-			env.OrderID)
-	}
-
-	for i, item := range payload.Items {
-		if strings.TrimSpace(item.SKU) == "" || item.Quantity <= 0 {
-			return fmt.Errorf("invalid item at index %d (sku=%q, qty=%d) for order_id=%s",
-				i,
-				item.SKU,
-				item.Quantity,
-				env.OrderID)
-		}
-	}
-
-	log.Printf("parsed order.created: event_id=%s order_id=%s deal_id=%s items_count=%d occurred_at=%s",
-		env.EventID,
-		env.OrderID,
-		payload.DealID,
-		len(payload.Items),
-		env.OccurredAt.Format(time.RFC3339))
-
-	return nil
-}
 
 // parseBrokers разбивает строку вида "host1:9092,host2:9092" на срез адресов
 // или возвращает fallback, если переменная пуста.
@@ -123,8 +59,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Создаём обработчик событий, который будет вызываться консьюмером для каждого сообщения.
-	handler := handleOrderEvent
+	// Берём экспортированный обработчик HandleOrderEvent из пакета internal/fulfillment,
+	// чтобы main.go не содержал деталей разбора и валидации события.
+	handler := fulfillment.HandleOrderEvent
 
 	// Инициализируем Kafka-консьюмер с переданным обработчиком и параметрами подключения.
 	consumer := fulfillment.NewConsumer(brokers, topic, groupID, handler)

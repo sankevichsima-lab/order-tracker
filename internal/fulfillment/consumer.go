@@ -47,9 +47,24 @@ func (c *Consumer) Run(ctx context.Context) error {
 	for {
 		msg, err := c.reader.FetchMessage(ctx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) {
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) {
 				return fmt.Errorf("fetch kafka message: %w", err)
 			}
+
+			log.Printf("fetch kafka message error: %v", err)
+
+			timer := time.NewTimer(c.retryDelays)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			continue
 		}
 
 		// Пытаемся распарсить сырые байты сообщения в структуру events.Envelope.
