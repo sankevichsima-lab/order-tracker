@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -51,7 +52,7 @@ func (r *Repository) ReservedItems(ctx context.Context, tx pgx.Tx, items []Reser
 
 	// Копируем и сортируем позиции по ProductID, чтобы все транзакции брали блокировки в едином порядке
 	// и не создавали deadlock при параллельных заказах с пересекающимися товарами.
-	sorted := make([]ReserveInput, 0, len(items))
+	sorted := make([]ReserveInput, len(items))
 	copy(sorted, items)
 	sort.Slice(sorted, func(i, j int) bool {
 		return sorted[i].ProductId < sorted[j].ProductId
@@ -159,4 +160,28 @@ func (r *Repository) ReleaseItems(ctx context.Context, tx pgx.Tx, items []Reserv
 		}
 	}
 	return nil
+}
+
+// GetProductIDBySKU находит внутренний UUID товара (id) по его уникальному артикулу (sku).
+// Работает внутри переданной транзакции tx, чтобы чтение согласовывалось с остальными шагами обработки.
+func (r *Repository) GetProductIDBySKU(ctx context.Context, tx pgx.Tx, sku string) (string, error) {
+	cleanSKU := strings.TrimSpace(sku)
+	if cleanSKU == "" {
+		return "", fmt.Errorf("sku is empty: %w", ErrInvalidQuantity)
+	}
+
+	var productID string
+
+	err := tx.QueryRow(ctx, `
+		SELECT id::text
+		FROM products
+		WHERE sku=$1
+	`, cleanSKU).Scan(&productID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", fmt.Errorf("product with sku %q: %w", cleanSKU, ErrProductNotFound)
+		}
+		return "", fmt.Errorf("select product by sku %q: %w", cleanSKU, err)
+	}
+	return productID, nil
 }
