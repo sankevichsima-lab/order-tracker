@@ -11,8 +11,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sankevichsima-lab/order-tracker/internal/fulfillment"
+	"github.com/sankevichsima-lab/order-tracker/internal/inventory"
 )
+
+const defaultDatabaseURL = "postgres://order_user:order_password@localhost:5432/order_tracker?sslmode=disable"
 
 // parseBrokers разбивает строку вида "host1:9092,host2:9092" на срез адресов
 // или возвращает fallback, если переменная пуста.
@@ -54,17 +58,30 @@ func main() {
 	topic := getEnvOrDefault("KAFKA_ORDER_CREATED_TOPIC", "order.created")
 	// Идентификатор группы консьюмеров, чтобы Kafka отслеживала смещения для fulfillment-service.
 	groupID := getEnvOrDefault("KAFKA_CONSUMER_GROUP", "fulfillment-service")
+	// Строка подключения к PostgreSQL (подходит под параметры из docker-compose.yml).
+	dbURL := getEnvOrDefault("DATABASE_URL", defaultDatabaseURL)
 
-	// Создаём корневой контекст, который автоматически отменится при получении SIGINT(Ctrl + C)
+	// Создаём корневой контекст, который автоматически отменится при получении SIGINT (Ctrl+C) или SIGTERM.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Берём экспортированный обработчик HandleOrderEvent из пакета internal/fulfillment,
-	// чтобы main.go не содержал деталей разбора и валидации события.
-	handler := fulfillment.HandleOrderEvent
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		log.Fatalf("create pgx pool: %v", err)
+	}
+	defer pool.Close()
 
-	// Инициализируем Kafka-консьюмер с переданным обработчиком и параметрами подключения.
-	consumer := fulfillment.NewConsumer(brokers, topic, groupID, handler)
+	pingCtx, cancelPing := context.WithTimeout(context.Background(), 5*time.Second)
+	err = pool.Ping(pingCtx)
+	cancelPing()
+	if err != nil {
+		log.Fatalf("ping postgres: %v", err)
+	}
+
+	repo := inventory.NewRepository()
+	orderHandler := fulfillment.NewOrderEventHandler(pool, repo)
+
+	consumer := fulfillment.NewConsumer(brokers, topic, groupID, orderHandler.Handle)
 
 	defer func() {
 		if err := consumer.Close(); err != nil {
@@ -74,28 +91,22 @@ func main() {
 
 	log.Printf("fulfillment-service started (brokers=%v, topic=%s, group=%s)", brokers, topic, groupID)
 
-	// Запускаем цикл чтения сообщений в отдельной горутине, чтобы main не блокировался
-	// и мог дождаться сигнала остановки и корректно завершить работу.
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-
-		// consumer.Run блокируется и читает сообщения до отмены ctx или критической ошибки
 		if err := consumer.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("consumer stopped with error: %v", err)
 			stop()
 		}
 	}()
 
-	// Ждём, пока придёт сигнал завершения (SIGINT / SIGTERM) или вызовется stop().
 	<-ctx.Done()
 	log.Println("shutdown signal received, stopping fulfillment-service...")
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Ждём завершения горутины консьюмера либо истечения таймаута остановки.
 	doneCh := make(chan struct{})
 	go func() {
 		wg.Wait()
