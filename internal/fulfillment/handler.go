@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/sankevichsima-lab/order-tracker/internal/events"
@@ -28,18 +29,26 @@ type OrderCreatedPayload struct {
 	Items  []OrderItem `json:"items"`             // Список позиций заказа из JSON-массива "items"
 }
 
+// ItemsReservedPayload описывает полезную нагрузку события успешного резервирования товаров.
+type ItemsReservedPayload struct {
+	DealID string                   `json:"deal_id,omitempty"` // Необязательный ID сделки; omitempty нужен при обратной сериализации в JSON
+	Items  []inventory.ReservedItem `json:"items"`             // Фактически зарезервированные позиции с ценой и количеством
+}
+
 // OrderEventHandler обрабатывает входящие события заказов и атомарно
 // резервирует товары на складе в PostgreSQL.
 type OrderEventHandler struct {
-	pool *pgxpool.Pool         // Пул подключений к PostgreSQL
-	repo *inventory.Repository // Репозиторий операций с остатками товаров
+	pool     *pgxpool.Pool         // Пул подключений к PostgreSQL
+	repo     *inventory.Repository // Репозиторий операций с остатками товаров
+	producer *events.Producer      // Продюсер Kafka для публикации событий
 }
 
 // NewOrderEventHandler создаёт обработчик событий заказа с нужными зависимостями.
-func NewOrderEventHandler(pool *pgxpool.Pool, repo *inventory.Repository) *OrderEventHandler {
+func NewOrderEventHandler(pool *pgxpool.Pool, repo *inventory.Repository, producer *events.Producer) *OrderEventHandler {
 	return &OrderEventHandler{
-		pool: pool,
-		repo: repo,
+		pool:     pool,
+		repo:     repo,
+		producer: producer,
 	}
 }
 
@@ -139,5 +148,52 @@ func (h *OrderEventHandler) Handle(ctx context.Context, env events.Envelope) err
 		len(reserved),
 		env.OccurredAt.Format(time.RFC3339))
 
+	h.publishItemsReserved(ctx, env, payload.DealID, reserved)
+
 	return nil
+}
+
+// publishItemsReserved формирует и публикует событие items.reserved в Kafka
+// после успешного резервирования позиций в БД.
+func (h *OrderEventHandler) publishItemsReserved(
+	ctx context.Context,
+	sourceEnv events.Envelope,
+	dealID string,
+	reserved []inventory.ReservedItem,
+) {
+	if h.producer == nil {
+		return
+	}
+
+	reservedPayload := ItemsReservedPayload{
+		DealID: dealID,
+		Items:  reserved,
+	}
+
+	rawPauload, err := json.Marshal(reservedPayload)
+	if err != nil {
+		log.Printf("marshal items.reserved payload: event_id=%s order_id=%s err=%v",
+			sourceEnv.EventID, sourceEnv.OrderID, err)
+		return
+	}
+
+	// Формируем новый конверт события: свой EventID, тип items.reserved и тот же OrderID,
+	// чтобы Kafka направила его в ту же партицию, что и исходное событие заказа.
+	now := time.Now().UTC()
+	reservedEnv := events.Envelope{
+		EventID:    uuid.NewString(),
+		EventType:  events.TopicItemsReserved,
+		OrderID:    sourceEnv.OrderID,
+		OccurredAt: now,
+		Payload:    rawPauload,
+	}
+
+	// Отдельный таймаут на отправку в Kafka, чтобы медленная сеть не подвешивала обработку;
+	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	if err := h.producer.Publish(pubCtx, events.TopicItemsReserved, reservedEnv); err != nil {
+		log.Printf("publish %s failed: event_id=%s order_id=%s err=%v",
+			events.TopicItemsReserved, reservedEnv.EventID, sourceEnv.OrderID, err)
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/sankevichsima-lab/order-tracker/internal/events"
 	"github.com/sankevichsima-lab/order-tracker/internal/fulfillment"
 	"github.com/sankevichsima-lab/order-tracker/internal/inventory"
 )
@@ -79,7 +80,15 @@ func main() {
 	}
 
 	repo := inventory.NewRepository()
-	orderHandler := fulfillment.NewOrderEventHandler(pool, repo)
+
+	producer := events.NewProducer(brokers)
+	defer func() {
+		if err := producer.Close(); err != nil {
+			log.Printf("close kafka producer: %v", err)
+		}
+	}()
+
+	orderHandler := fulfillment.NewOrderEventHandler(pool, repo, producer)
 
 	consumer := fulfillment.NewConsumer(brokers, topic, groupID, orderHandler.Handle)
 

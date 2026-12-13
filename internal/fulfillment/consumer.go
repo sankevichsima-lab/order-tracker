@@ -17,10 +17,11 @@ import (
 type Handler func(ctx context.Context, env events.Envelope) error
 
 type Consumer struct {
-	reader      *kafka.Reader // клиент kafka-go для подключения к брокеру и чтения сообщений
-	handler     Handler       // внешняя функция бизнес-логики для обработки события
-	maxRetries  int           // максимальное число попыток обработать одно событие при ошибке
-	retryDelays time.Duration // базовая пауза между повторными попытками
+	reader         *kafka.Reader // клиент kafka-go для подключения к брокеру и чтения сообщений
+	handler        Handler       // внешняя функция бизнес-логики для обработки события
+	maxRetries     int           // максимальное число попыток обработать одно событие при ошибке
+	retryDelays    time.Duration // базовая пауза между повторными попытками
+	attemptTimeout time.Duration // максимальное время на одну попытку выполнения handler
 }
 
 func NewConsumer(brokers []string, topic string, groupID string, handler Handler) *Consumer {
@@ -34,10 +35,11 @@ func NewConsumer(brokers []string, topic string, groupID string, handler Handler
 	})
 
 	return &Consumer{
-		reader:      reader,
-		handler:     handler,
-		maxRetries:  3,
-		retryDelays: 500 * time.Millisecond,
+		reader:         reader,
+		handler:        handler,
+		maxRetries:     3,
+		retryDelays:    500 * time.Millisecond,
+		attemptTimeout: 3 * time.Second,
 	}
 }
 
@@ -87,13 +89,15 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 			log.Printf("failed to process event_id=%s type=%s order_id=%s after retries: %v",
 				env.EventID, env.EventType, env.OrderID, err)
+
+			if commitErr := c.reader.CommitMessages(context.WithoutCancel(ctx)); commitErr != nil {
+				log.Printf("commit failed message offset=%d: %v", msg.Offset, commitErr)
+			}
+
 			continue
 		}
 
-		if err := c.reader.CommitMessages(ctx, msg); err != nil {
-			if errors.Is(err, context.Canceled) {
-				return nil
-			}
+		if err := c.reader.CommitMessages(context.WithoutCancel(ctx), msg); err != nil {
 			log.Printf("commit message offset=%d: %v", msg.Offset, err)
 		}
 	}
@@ -109,7 +113,17 @@ func (c *Consumer) processWithRetry(ctx context.Context, env events.Envelope) er
 			return ctx.Err()
 		}
 
-		if err := c.handler(ctx, env); err != nil {
+		// Ограничиваем длительность одной попытки, чтобы зависший вызов не затянул работу.
+		attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout)
+		err := c.handler(attemptCtx, env)
+		cancel()
+
+		if err != nil {
+			// Если отменился сам родительский ctx (остановка сервиса), сразу выходим.
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
 			lastErr = err
 			log.Printf("handler error (attempt %d/%d, event_id=%s): %v",
 				attempt, c.maxRetries, env.EventID, err)
@@ -119,7 +133,6 @@ func (c *Consumer) processWithRetry(ctx context.Context, env events.Envelope) er
 			}
 
 			timer := time.NewTimer(c.retryDelays * time.Duration(attempt))
-
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -128,8 +141,10 @@ func (c *Consumer) processWithRetry(ctx context.Context, env events.Envelope) er
 			}
 			continue
 		}
+
 		return nil
 	}
+
 	return lastErr
 }
 
