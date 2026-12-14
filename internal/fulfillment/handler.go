@@ -82,12 +82,7 @@ func (h *OrderEventHandler) Handle(ctx context.Context, env events.Envelope) err
 			"shipment dispatched; order marked as DISPATCHED",
 		)
 	case events.TopicOrderCancelled:
-		return h.applyStatusTransition(
-			ctx,
-			env,
-			StatusCancelled,
-			"order cancelled; order marked as CANCELLED",
-		)
+		return h.handleOrderCancelled(ctx, env)
 	default:
 		log.Printf("skipping event with unexpected type: event_id=%s type=%s order_id=%s",
 			env.EventID,
@@ -95,6 +90,120 @@ func (h *OrderEventHandler) Handle(ctx context.Context, env events.Envelope) err
 			env.OrderID)
 		return nil
 	}
+}
+
+// handleOrderCancelled переводит заказ в статус CANCELLED (через TransitionOrder)
+// и при первом переходе в рамках одной транзакции освобождает резерв товаров по order_items.
+func (h *OrderEventHandler) handleOrderCancelled(ctx context.Context, env events.Envelope) error {
+	if h.fulfillmentRepo == nil {
+		return fmt.Errorf("fulfillment repository is nil (event_id=%s, order_id=%s)",
+			env.EventID, env.OrderID)
+	}
+
+	// Сначала пытаемся зафиксировать переход заказа в статус CANCELLED.
+	// TransitionOrder сам проверит допустимость перехода и идемпотентность.
+	changed, err := h.fulfillmentRepo.TransitionOrder(ctx, OrderEventEntry{
+		OrderID: env.OrderID,
+		Status:  StatusCancelled,
+		Source:  "fulfillment-service",
+		Comment: fmt.Sprintf("order cancelled; order marked as CANCELLED (event_id=%s)", env.EventID),
+	})
+	if err != nil {
+		// Невалидный переход (например, попытка отменить уже доставленный заказ) игнорируем,
+		// чтобы консьюмер не зацикливался на ретраях.
+		if errors.Is(err, ErrInvalidTransition) {
+			log.Printf("ignoring invalid transition on cancel: event_id=%s type=%s order_id=%s err=%v",
+				env.EventID, env.EventType, env.OrderID, err)
+			return nil
+		}
+		return fmt.Errorf("transition order to %s (event_id=%s, order_id=%s): %w",
+			StatusCancelled, env.EventID, env.OrderID, err)
+	}
+
+	// Если статус уже был CANCELLED — это дубликат события: резерв снимать повторно нельзя.
+	if !changed {
+		log.Printf("idempotent cancel event skipped: event_id=%s type=%s order_id=%s status=%s",
+			env.EventID, env.EventType, env.OrderID, StatusCancelled)
+		return nil
+	}
+
+	// Если репозиторий инвентаря или пул БД не заданы — логируем предупреждение, но сам факт
+	// отмены заказа уже зафиксирован.
+	if h.repo == nil || h.pool == nil {
+		log.Printf("order cancelled without inventory release (repo/pool nil): event_id=%s order_id=%s",
+			env.EventID, env.OrderID)
+		return nil
+	}
+
+	tx, err := h.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx to release reservation for order_id=%s: %w", env.OrderID, err)
+	}
+
+	defer func() {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+	}()
+
+	rows, err := tx.Query(ctx, `
+		SELECT product_id::text, quantity
+		FROM order_items
+		WHERE order_id = $1::uuid
+	`, env.OrderID)
+	if err != nil {
+		return fmt.Errorf("query order_items for order_id=%s: %w", env.OrderID, err)
+	}
+	defer rows.Close()
+
+	// Формируем срез позиций для снятия резерва в inventory.Repository.ReleaseItems.
+	var releaseInputs []inventory.ReserveInput
+	for rows.Next() {
+		var (
+			productID string
+			qty       int32
+		)
+
+		if err := rows.Scan(&productID, &qty); err != nil {
+			return fmt.Errorf("scan order_item for order_id=%s: %w", env.OrderID, err)
+		}
+
+		releaseInputs = append(releaseInputs, inventory.ReserveInput{
+			ProductId: productID,
+			Quantity:  qty,
+		})
+	}
+
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate order_items for order_id=%s: %w", env.OrderID, err)
+	}
+
+	// Если у заказа нет строк в order_items (например, заказ отменили до записи позиций),
+	// просто коммитим транзакцию и выходим.
+	if len(releaseInputs) == 0 {
+		if err := tx.Commit(ctx); err != nil {
+			return fmt.Errorf("commit empty release tx for order_id=%s: %w", env.OrderID, err)
+		}
+		log.Printf("order cancelled with no items to release: event_id=%s order_id=%s",
+			env.EventID, env.OrderID)
+		return nil
+	}
+
+	// Снимаем резерв с товаров: ReleaseItems сам отсортирует позиции и возьмёт FOR UPDATE блокировки.
+	if err := h.repo.ReleaseItems(ctx, tx, releaseInputs); err != nil {
+		return fmt.Errorf("release items for order_id=%s: %w", env.OrderID, err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit release tx for order_id=%s: %w", env.OrderID, err)
+	}
+
+	log.Printf("order cancelled and reservation released: event_id=%s order_id=%s released_items=%d occurred_at=%s",
+		env.EventID,
+		env.OrderID,
+		len(releaseInputs),
+		env.OccurredAt.Format(time.RFC3339),
+	)
+
+	return nil
 }
 
 // publishItemsReserved формирует и публикует событие items.reserved в Kafka
