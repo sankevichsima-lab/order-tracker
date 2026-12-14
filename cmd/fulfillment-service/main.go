@@ -80,6 +80,7 @@ func main() {
 	}
 
 	repo := inventory.NewRepository()
+	fulfillmentRepo := fulfillment.NewRepository(pool)
 
 	producer := events.NewProducer(brokers)
 	defer func() {
@@ -88,7 +89,7 @@ func main() {
 		}
 	}()
 
-	orderHandler := fulfillment.NewOrderEventHandler(pool, repo, producer)
+	orderHandler := fulfillment.NewOrderEventHandler(pool, repo, producer, fulfillmentRepo)
 
 	consumer := fulfillment.NewConsumer(brokers, topic, groupID, orderHandler.Handle)
 
