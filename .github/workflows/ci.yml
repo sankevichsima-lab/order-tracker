@@ -1,12 +1,13 @@
-mkdir -p .github/workflows
 cat <<'EOF' > .github/workflows/ci.yml
-
 name: CI
 
 on:
   push:
-    branches: [ "master" ]
-    pull_request: [ "master" ]
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
 
 jobs:
   test-and-build:
@@ -21,16 +22,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      
+
       - name: Run go vet
         run: go vet ./...
-      
+
       - name: Run unit tests with race detector
         run: go test -race -count=1 ./...
-      
+
       - name: Build all packages
         run: go build ./...
-      
+
       - name: Build Docker image
         run: docker build --build-arg SERVICE_NAME=order-service -t order-tracker/order-service:ci .
 EOF
