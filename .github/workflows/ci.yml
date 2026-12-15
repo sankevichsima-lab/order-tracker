@@ -1,4 +1,3 @@
-cat <<'EOF' > .github/workflows/ci.yml
 name: CI
 
 on:
@@ -34,4 +33,3 @@ jobs:
 
       - name: Build Docker image
         run: docker build --build-arg SERVICE_NAME=order-service -t order-tracker/order-service:ci .
-EOF
