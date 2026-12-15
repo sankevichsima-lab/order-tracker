@@ -10,48 +10,49 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// Domain errors returned by stock repository operations.
+// Доменные ошибки, возвращаемые операциями репозитория остатков.
 var (
-	// Передали пустой список позиций, пустой product_id или количество <= 0 (резервировать/снимать можно только > 0 штук).
-	ErrInvalidQuantity = errors.New("quantity must be greater than zero")
-
-	// Товар с таким id вообще не найден в таблице products.
-	ErrProductNotFound = errors.New("product not found")
-
-	// Свободного остатка (total_qty - reserved_qty) не хватает, чтобы зарезервировать нужное количество.
-	ErrInsufficientStock = errors.New("insufficient available stock")
-
-	// В резерве (reserved_qty) меньше штук, чем пытаются снять/вернуть.
+	ErrInvalidQuantity     = errors.New("quantity must be greater than zero")
+	ErrProductNotFound     = errors.New("product not found")
+	ErrInsufficientStock   = errors.New("insufficient available stock")
 	ErrInsufficientReserve = errors.New("insufficient reserved stock")
 )
 
-// ReserveInput описывает одну позицию товара для резервирования или снятия резерва.
+// ReserveInput describes a single product quantity change for reservation or release.
+// ReserveInput описывает изменение количества товара при резервировании или снятии резерва.
 type ReserveInput struct {
 	ProductId string
 	Quantity  int32
 }
 
+// ReservedItem represents a reserved product line along with its unit price in cents.
+// ReservedItem описывает зарезервированную позицию товара вместе с ценой в центах.
 type ReservedItem struct {
 	ProductID  string
 	Quantity   int32
 	PriceCents int64
 }
 
-// Repository отвечает за безопасные операции с остатками в таблице products внутри транзакции.
+// Repository performs transactional stock checks, reservations, and releases on PostgreSQL products.
+// Repository выполняет транзакционные проверки, резервирование и снятие резерва по таблице products.
 type Repository struct{}
 
+// NewRepository creates a new inventory Repository instance.
+// NewRepository создает новый экземпляр репозитория склада Repository.
 func NewRepository() *Repository {
 	return &Repository{}
 }
 
-// ReserveItems атомарно проверяет доступный остаток (total_qty - reserved_qty) и увеличивает reserved_qty.
-// Работает внутри переданной транзакции tx, чтобы все изменения применились или откатились вместе.
+// ReservedItems validates available stock (total_qty - reserved_qty) and increments reserved_qty within tx.
+// ReservedItems проверяет свободный остаток (total_qty - reserved_qty) и увеличивает reserved_qty в транзакции tx.
 func (r *Repository) ReservedItems(ctx context.Context, tx pgx.Tx, items []ReserveInput) ([]ReservedItem, error) {
 	if len(items) == 0 {
 		return nil, fmt.Errorf("items list is empty: %w", ErrInvalidQuantity)
 	}
 
-	// Копируем и сортируем позиции по ProductID, чтобы все транзакции брали блокировки в едином порядке
-	// и не создавали deadlock при параллельных заказах с пересекающимися товарами.
+	// Sort a copy by ProductId so concurrent transactions acquire row locks in a consistent order and avoid deadlocks.
+	// Сортируем копию по ProductId, чтобы параллельные транзакции брали блокировки в едином порядке без deadlock.
 	sorted := make([]ReserveInput, len(items))
 	copy(sorted, items)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -65,8 +66,8 @@ func (r *Repository) ReservedItems(ctx context.Context, tx pgx.Tx, items []Reser
 			return nil, fmt.Errorf("invalid item (product_id=%q, qty=%d): %w", item.ProductId, item.Quantity, ErrInvalidQuantity)
 		}
 
-		// Блокируем строку товара на время транзакции (FOR UPDATE), чтобы никто другой
-		// не изменил total_qty и reserved_qty, пока мы проверяем остаток и делаем UPDATE.
+		// Lock the product row for the duration of the transaction so stock levels cannot drift before update.
+		// Блокируем строку товара через FOR UPDATE на время транзакции, чтобы остатки не изменились до обновления.
 		var (
 			priceCents  int64
 			totalQty    int32
@@ -86,14 +87,12 @@ func (r *Repository) ReservedItems(ctx context.Context, tx pgx.Tx, items []Reser
 			return nil, fmt.Errorf("select product %s for update: %w", item.ProductId, err)
 		}
 
-		// Свободный остаток — это всего на складе минус уже зарезервированное под другие заказы.
 		availableQty := totalQty - reservedQty
 		if availableQty < item.Quantity {
 			return nil, fmt.Errorf("product %s (available=%d, requested=%d): %w",
 				item.ProductId, availableQty, item.Quantity, ErrInsufficientStock)
 		}
 
-		// Увеличиваем reserved_qty и обновляем updated_at.
 		_, err = tx.Exec(ctx, `
 			UPDATE products
 			SET reserved_qty =  reserved_qty + $1, 
@@ -113,12 +112,15 @@ func (r *Repository) ReservedItems(ctx context.Context, tx pgx.Tx, items []Reser
 	return result, nil
 }
 
-// ReleaseItems снимает резерв с товаров (уменьшает reserved_qty, возвращая их в свободный остаток).
+// ReleaseItems decrements reserved_qty for each requested product within tx after verifying reserved stock.
+// ReleaseItems уменьшает reserved_qty по каждой позиции в транзакции tx после проверки зарезервированного остатка.
 func (r *Repository) ReleaseItems(ctx context.Context, tx pgx.Tx, items []ReserveInput) error {
 	if len(items) == 0 {
 		return fmt.Errorf("items list is empty: %w", ErrInvalidQuantity)
 	}
 
+	// Sort items by ProductId to match reservation lock ordering and prevent deadlocks.
+	// Сортируем позиции по ProductId для согласованного порядка блокировок и защиты от deadlock.
 	sorted := make([]ReserveInput, len(items))
 	copy(sorted, items)
 	sort.Slice(sorted, func(i, j int) bool {
@@ -162,8 +164,8 @@ func (r *Repository) ReleaseItems(ctx context.Context, tx pgx.Tx, items []Reserv
 	return nil
 }
 
-// GetProductIDBySKU находит внутренний UUID товара (id) по его уникальному артикулу (sku).
-// Работает внутри переданной транзакции tx, чтобы чтение согласовывалось с остальными шагами обработки.
+// GetProductIDBySKU resolves a product UUID string by its unique SKU within transaction tx.
+// GetProductIDBySKU находит UUID товара по его уникальному SKU в рамках транзакции tx.
 func (r *Repository) GetProductIDBySKU(ctx context.Context, tx pgx.Tx, sku string) (string, error) {
 	cleanSKU := strings.TrimSpace(sku)
 	if cleanSKU == "" {

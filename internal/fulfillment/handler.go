@@ -17,35 +17,38 @@ import (
 	"github.com/sankevichsima-lab/order-tracker/internal/inventory"
 )
 
-// OrderItem описывает одну товарную позицию внутри заказа.
+// OrderItem represents a single line item inside an order payload.
+// OrderItem описывает одну товарную позицию внутри payload заказа.
 type OrderItem struct {
-	SKU      string `json:"sku"`      // Артикул товара из JSON-поля "sku"
-	Quantity int    `json:"quantity"` // Количество единиц товара из JSON-поля "quantity"
+	SKU      string `json:"sku"`
+	Quantity int    `json:"quantity"`
 }
 
-// OrderCreatedPayload описывает структуру данных внутри поля Payload
-// для события создания заказа (order.created).
+// OrderCreatedPayload holds the payload data for an order.created event.
+// OrderCreatedPayload описывает данные payload для события создания заказа (order.created).
 type OrderCreatedPayload struct {
-	DealID string      `json:"deal_id,omitempty"` // Необязательный ID сделки; omitempty нужен при обратной сериализации в JSON
-	Items  []OrderItem `json:"items"`             // Список позиций заказа из JSON-массива "items"
+	DealID string      `json:"deal_id,omitempty"`
+	Items  []OrderItem `json:"items"`
 }
 
-// ItemsReservedPayload описывает полезную нагрузку события успешного резервирования товаров.
+// ItemsReservedPayload holds the payload emitted after inventory reservation succeeds.
+// ItemsReservedPayload описывает payload события успешного резервирования товаров.
 type ItemsReservedPayload struct {
-	DealID string                   `json:"deal_id,omitempty"` // Необязательный ID сделки; omitempty нужен при обратной сериализации в JSON
-	Items  []inventory.ReservedItem `json:"items"`             // Фактически зарезервированные позиции с ценой и количеством
+	DealID string                   `json:"deal_id,omitempty"`
+	Items  []inventory.ReservedItem `json:"items"`
 }
 
-// OrderEventHandler обрабатывает входящие события заказов и атомарно
-// резервирует товары на складе в PostgreSQL.
+// OrderEventHandler processes incoming order lifecycle events and coordinates inventory and status updates.
+// OrderEventHandler обрабатывает входящие события жизненного цикла заказа и координирует склад и статусы.
 type OrderEventHandler struct {
-	pool            *pgxpool.Pool         // Пул подключений к PostgreSQL
-	repo            *inventory.Repository // Репозиторий операций с остатками товаров
-	producer        *events.Producer      // Продюсер Kafka для публикации событий
-	fulfillmentRepo *Repository           // НОВОЕ: репозиторий смены статусов заказа и записи в order_events
+	pool            *pgxpool.Pool
+	repo            *inventory.Repository
+	producer        *events.Producer
+	fulfillmentRepo *Repository
 }
 
-// NewOrderEventHandler создаёт обработчик событий заказа с нужными зависимостями.
+// NewOrderEventHandler creates an OrderEventHandler with its required dependencies.
+// NewOrderEventHandler создает обработчик событий заказа с необходимыми зависимостями.
 func NewOrderEventHandler(pool *pgxpool.Pool, repo *inventory.Repository, producer *events.Producer, fulfillmentRepo *Repository) *OrderEventHandler {
 	return &OrderEventHandler{
 		pool:            pool,
@@ -55,15 +58,13 @@ func NewOrderEventHandler(pool *pgxpool.Pool, repo *inventory.Repository, produc
 	}
 }
 
-// Handle проверяет конверт события, валидирует payload заказа и внутри транзакции
-// находит товары по SKU и резервирует их остатки в таблице products.
+// Handle routes an incoming event envelope by EventType to its corresponding handler.
+// Handle маршрутизирует входящий конверт события по EventType в нужный обработчик.
 func (h *OrderEventHandler) Handle(ctx context.Context, env events.Envelope) error {
-	// Если контекст уже отменён (например, при остановке сервиса) — сразу выходим.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	// Пропускаем события с типом, отличным от order.created.
 	switch env.EventType {
 	case events.TopicOrderCreated:
 		return h.handleOrderCreated(ctx, env)
@@ -92,16 +93,12 @@ func (h *OrderEventHandler) Handle(ctx context.Context, env events.Envelope) err
 	}
 }
 
-// handleOrderCancelled переводит заказ в статус CANCELLED (через TransitionOrder)
-// и при первом переходе в рамках одной транзакции освобождает резерв товаров по order_items.
 func (h *OrderEventHandler) handleOrderCancelled(ctx context.Context, env events.Envelope) error {
 	if h.fulfillmentRepo == nil {
 		return fmt.Errorf("fulfillment repository is nil (event_id=%s, order_id=%s)",
 			env.EventID, env.OrderID)
 	}
 
-	// Сначала пытаемся зафиксировать переход заказа в статус CANCELLED.
-	// TransitionOrder сам проверит допустимость перехода и идемпотентность.
 	changed, err := h.fulfillmentRepo.TransitionOrder(ctx, OrderEventEntry{
 		OrderID: env.OrderID,
 		Status:  StatusCancelled,
@@ -109,8 +106,8 @@ func (h *OrderEventHandler) handleOrderCancelled(ctx context.Context, env events
 		Comment: fmt.Sprintf("order cancelled; order marked as CANCELLED (event_id=%s)", env.EventID),
 	})
 	if err != nil {
-		// Невалидный переход (например, попытка отменить уже доставленный заказ) игнорируем,
-		// чтобы консьюмер не зацикливался на ретраях.
+		// Ignore invalid transitions (e.g., cancelling an already delivered order) to avoid retry loops.
+		// Игнорируем невалидные переходы (например, отмену уже доставленного заказа), чтобы не зацикливать ретраи.
 		if errors.Is(err, ErrInvalidTransition) {
 			log.Printf("ignoring invalid transition on cancel: event_id=%s type=%s order_id=%s err=%v",
 				env.EventID, env.EventType, env.OrderID, err)
@@ -120,15 +117,14 @@ func (h *OrderEventHandler) handleOrderCancelled(ctx context.Context, env events
 			StatusCancelled, env.EventID, env.OrderID, err)
 	}
 
-	// Если статус уже был CANCELLED — это дубликат события: резерв снимать повторно нельзя.
+	// Skip releasing stock on duplicate cancellation events so reserved stock is not released twice.
+	// Пропускаем снятие резерва при дубликате отмены, чтобы не освободить остатки повторно.
 	if !changed {
 		log.Printf("idempotent cancel event skipped: event_id=%s type=%s order_id=%s status=%s",
 			env.EventID, env.EventType, env.OrderID, StatusCancelled)
 		return nil
 	}
 
-	// Если репозиторий инвентаря или пул БД не заданы — логируем предупреждение, но сам факт
-	// отмены заказа уже зафиксирован.
 	if h.repo == nil || h.pool == nil {
 		log.Printf("order cancelled without inventory release (repo/pool nil): event_id=%s order_id=%s",
 			env.EventID, env.OrderID)
@@ -154,7 +150,6 @@ func (h *OrderEventHandler) handleOrderCancelled(ctx context.Context, env events
 	}
 	defer rows.Close()
 
-	// Формируем срез позиций для снятия резерва в inventory.Repository.ReleaseItems.
 	var releaseInputs []inventory.ReserveInput
 	for rows.Next() {
 		var (
@@ -176,8 +171,6 @@ func (h *OrderEventHandler) handleOrderCancelled(ctx context.Context, env events
 		return fmt.Errorf("iterate order_items for order_id=%s: %w", env.OrderID, err)
 	}
 
-	// Если у заказа нет строк в order_items (например, заказ отменили до записи позиций),
-	// просто коммитим транзакцию и выходим.
 	if len(releaseInputs) == 0 {
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit empty release tx for order_id=%s: %w", env.OrderID, err)
@@ -187,7 +180,6 @@ func (h *OrderEventHandler) handleOrderCancelled(ctx context.Context, env events
 		return nil
 	}
 
-	// Снимаем резерв с товаров: ReleaseItems сам отсортирует позиции и возьмёт FOR UPDATE блокировки.
 	if err := h.repo.ReleaseItems(ctx, tx, releaseInputs); err != nil {
 		return fmt.Errorf("release items for order_id=%s: %w", env.OrderID, err)
 	}
@@ -206,8 +198,6 @@ func (h *OrderEventHandler) handleOrderCancelled(ctx context.Context, env events
 	return nil
 }
 
-// publishItemsReserved формирует и публикует событие items.reserved в Kafka
-// после успешного резервирования позиций в БД.
 func (h *OrderEventHandler) publishItemsReserved(
 	ctx context.Context,
 	sourceEnv events.Envelope,
@@ -230,8 +220,8 @@ func (h *OrderEventHandler) publishItemsReserved(
 		return
 	}
 
-	// Формируем новый конверт события: свой EventID, тип items.reserved и тот же OrderID,
-	// чтобы Kafka направила его в ту же партицию, что и исходное событие заказа.
+	// Keep OrderID as the event key so downstream consumers preserve per-order event ordering.
+	// Сохраняем OrderID в конверте, чтобы события одного заказа оставались в одной партиции Kafka.
 	now := time.Now().UTC()
 	reservedEnv := events.Envelope{
 		EventID:    uuid.NewString(),
@@ -241,7 +231,8 @@ func (h *OrderEventHandler) publishItemsReserved(
 		Payload:    rawPauload,
 	}
 
-	// Отдельный таймаут на отправку в Kafka, чтобы медленная сеть не подвешивала обработку;
+	// Detach from parent cancellation with a bounded timeout so Kafka publish is not aborted mid-flight.
+	// Отвязываем от отмены родительского ctx с таймаутом, чтобы публикация в Kafka не обрывалась на лету.
 	pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
@@ -251,8 +242,6 @@ func (h *OrderEventHandler) publishItemsReserved(
 	}
 }
 
-// applyStatusTransition выполняет атомарную смену статуса заказа и запись в order_events
-// через fulfillmentRepo, учитывая идемпотентность и правила переходов.
 func (h *OrderEventHandler) applyStatusTransition(
 	ctx context.Context,
 	env events.Envelope,
@@ -271,8 +260,8 @@ func (h *OrderEventHandler) applyStatusTransition(
 		Comment: fmt.Sprintf("%s (event_id=%s)", comment, env.EventID),
 	})
 	if err != nil {
-		// Если переход запрещён (например, заказ уже отменён или событие пришло не в том порядке),
-		// логируем и возвращаем nil, чтобы не зацикливать консьюмер на невалидном переходе.
+		// Treat invalid state transitions as non-retriable so out-of-order or post-cancel events do not loop.
+		// Считаем недопустимые переходы статусов неретрабельными, чтобы события не зацикливали консьюмер.
 		if errors.Is(err, ErrInvalidTransition) {
 			log.Printf("ignoring invalid transition: event_id=%s type=%s order_id=%s err=%v",
 				env.EventID, env.EventType, env.OrderID, err)
@@ -298,8 +287,6 @@ func (h *OrderEventHandler) applyStatusTransition(
 	return nil
 }
 
-// handleOrderCreated валидирует payload заказа, внутри транзакции находит товары
-// по SKU и резервирует их остатки в таблице products, затем публикует items.reserved.
 func (h *OrderEventHandler) handleOrderCreated(ctx context.Context, env events.Envelope) error {
 	var payload OrderCreatedPayload
 	if err := json.Unmarshal(env.Payload, &payload); err != nil {
@@ -315,7 +302,8 @@ func (h *OrderEventHandler) handleOrderCreated(ctx context.Context, env events.E
 			env.OrderID)
 	}
 
-	// Валидируем каждую позицию до открытия транзакции БД.
+	// Validate item quantities and int32 bounds before starting a database transaction.
+	// Проверяем позиции и границы int32 до открытия транзакции в базе.
 	for i, item := range payload.Items {
 		if strings.TrimSpace(item.SKU) == "" || item.Quantity <= 0 {
 			return fmt.Errorf("invalid item at index %d (sku=%q, qty=%d) for order_id=%s",
@@ -341,7 +329,6 @@ func (h *OrderEventHandler) handleOrderCreated(ctx context.Context, env events.E
 		_ = tx.Rollback(context.WithoutCancel(ctx))
 	}()
 
-	// Собираем позиции в формат репозитория (ProductId + Quantity).
 	reserveInputs := make([]inventory.ReserveInput, 0, len(payload.Items))
 	for _, item := range payload.Items {
 		cleanSKU := strings.TrimSpace(item.SKU)

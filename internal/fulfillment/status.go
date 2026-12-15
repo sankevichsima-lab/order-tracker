@@ -2,18 +2,21 @@ package fulfillment
 
 import "strings"
 
+// Order fulfillment lifecycle statuses persisted in PostgreSQL.
+// Статусы жизненного цикла исполнения заказа, хранящиеся в PostgreSQL.
 const (
-	StatusPending    = "PENDING"    // Заказ создан, ожидает резервирования/дальнейших шагов
-	StatusReserved   = "RESERVED"   // Товары зарезервированы под заказ
-	StatusDispatched = "DISPATCHED" // Заказ передан в доставку / отправлен
-	StatusDelivered  = "DELIVERED"  // Заказ успешно доставлен клиенту
-	StatusCancelled  = "CANCELLED"  // Заказ отменён
-	StatusFailed     = "FAILED"     // Обработка заказа завершилась ошибкой
+	StatusPending    = "PENDING"
+	StatusReserved   = "RESERVED"
+	StatusDispatched = "DISPATCHED"
+	StatusDelivered  = "DELIVERED"
+	StatusCancelled  = "CANCELLED"
+	StatusFailed     = "FAILED"
 )
 
-// allowedTransitions описывает карту допустимых переходов:
-// внешний ключ — текущий статус (from),
-// внутренний map — допустимые следующие статусы (to).
+// allowedTransitions defines valid forward state changes (from -> allowed to).
+// Terminal states (DELIVERED, CANCELLED, FAILED) have no outgoing transitions by default.
+// allowedTransitions задает разрешенные переходы между статусами (из from в to).
+// Терминальные статусы (DELIVERED, CANCELLED, FAILED) по умолчанию не имеют исходящих переходов.
 var allowedTransitions = map[string]map[string]bool{
 	StatusPending: {
 		StatusReserved:  true,
@@ -29,20 +32,15 @@ var allowedTransitions = map[string]map[string]bool{
 		StatusDelivered: true,
 		StatusFailed:    true,
 	},
-	StatusDelivered: {
-		// Терминальный статус: доставленный заказ дальше не переводим.
-	},
-	StatusCancelled: {
-		// Терминальный статус: отменённый заказ не переоткрываем.
-	},
-	StatusFailed: {
-		// При необходимости повторной обработки можно разрешить StatusPending или StatusReserved,
-		// но по умолчанию держим явно заданные правила.
-	},
+	StatusDelivered: {},
+	StatusCancelled: {},
+	StatusFailed:    {},
 }
 
-// CanTransition проверяет, разрешён ли переход заказа из статуса from в статус to.
-// Нормализуем пробелы и регистр, чтобы входные строки работали предсказуемо.
+// CanTransition reports whether a transition from status "from" to "to" is allowed,
+// normalizing whitespace and casing on both inputs.
+// CanTransition проверяет, разрешен ли переход из статуса from в статус to,
+// нормализуя пробелы и регистр обоих значений.
 func CanTransition(from, to string) bool {
 	fromNorm := strings.ToUpper(strings.TrimSpace(from))
 	toNorm := strings.ToUpper(strings.TrimSpace(to))

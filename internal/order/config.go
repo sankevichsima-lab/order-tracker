@@ -9,17 +9,20 @@ import (
 	"time"
 )
 
+// Config holds runtime settings for the order service loaded from environment variables.
+// Config хранит параметры запуска сервиса заказов, загружаемые из переменных окружения.
 type Config struct {
-	HTTPAddr          string        // Адрес и порт HTTP-сервера
-	DatabaseURL       string        // Строка подключения к PostgreSQL
-	JWTSecret         []byte        // Секретный ключ для подписи и проверки JWT
-	JWTExperation     time.Duration // Время жизни JWT-токена
-	AESKey            []byte        // Симметричный ключ
-	InventoryGRPCAddr string        // Адрес gRPC-сервера inventory-service
-	GRPCTimeout       time.Duration // Таймаут на один gRPC-вызов к складу
+	HTTPAddr          string
+	DatabaseURL       string
+	JWTSecret         []byte
+	JWTExperation     time.Duration
+	AESKey            []byte
+	InventoryGRPCAddr string
+	GRPCTimeout       time.Duration
 }
 
-// LoadConfig читает настройки из переменных окружения и валидирует критичные поля
+// LoadConfig loads and validates order service configuration from environment variables.
+// LoadConfig загружает и валидирует конфигурацию сервиса заказов из переменных окружения.
 func LoadConfig() (Config, error) {
 	httpAddr := getEnv("ORDER_HTTP_ADDR", ":8080")
 
@@ -55,10 +58,13 @@ func LoadConfig() (Config, error) {
 	}, nil
 }
 
-// loadAESKey загружает 32-байтный ключ для AES-256-GCM из base64 или использует dev-ключ
+// loadAESKey decodes a 32-byte base64 AES-256-GCM key from AES_KEY_B64 or falls back to a dev key.
+// loadAESKey декодирует 32-байтный base64-ключ AES-256-GCM из AES_KEY_B64 или использует dev-ключ.
 func loadAESKey() ([]byte, error) {
 	rawB64 := os.Getenv("AES_KEY_B64")
 	if rawB64 == "" {
+		// Use a fixed 32-byte dev fallback only when AES_KEY_B64 is unset.
+		// Используем фиксированный 32-байтный dev-ключ только когда AES_KEY_B64 не задан.
 		return []byte("0123456789abcdef0123456789abcdef"), nil
 	}
 
@@ -74,7 +80,6 @@ func loadAESKey() ([]byte, error) {
 	return key, nil
 }
 
-// getEnv возвращает значение переменной окружения или fallback, если переменная пустая
 func getEnv(key, fallback string) string {
 	if val, ok := os.LookupEnv(key); ok && val != "" {
 		return val
@@ -82,7 +87,8 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
-// getDurationEnv читает длительность (например "5s", "24h") или число секунд
+// getDurationEnv parses a Go duration string or positive integer seconds from an environment variable.
+// getDurationEnv читает длительность в формате Go или положительное число секунд из переменной окружения.
 func getDurationEnv(key string, fallback time.Duration) time.Duration {
 	raw, ok := os.LookupEnv(key)
 	if !ok || raw == "" {

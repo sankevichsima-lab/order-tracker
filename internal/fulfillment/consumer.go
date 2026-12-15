@@ -22,17 +22,23 @@ type consumeJob struct {
 	env events.Envelope
 }
 
+// Handler processes a decoded order event envelope.
+// Handler обрабатывает декодированный конверт события заказа.
 type Handler func(ctx context.Context, env events.Envelope) error
 
+// Consumer reads Kafka messages concurrently with bounded retries and per-attempt timeouts.
+// Consumer читает сообщения из Kafka конкурентно с ограниченными ретраями и таймаутом на попытку.
 type Consumer struct {
-	reader         *kafka.Reader // клиент kafka-go для подключения к брокеру и чтения сообщений
-	handler        Handler       // внешняя функция бизнес-логики для обработки события
-	maxRetries     int           // максимальное число попыток обработать одно событие при ошибке
-	retryDelays    time.Duration // базовая пауза между повторными попытками
-	attemptTimeout time.Duration // максимальное время на одну попытку выполнения handler
+	reader         *kafka.Reader
+	handler        Handler
+	maxRetries     int
+	retryDelays    time.Duration
+	attemptTimeout time.Duration
 	workerCount    int
 }
 
+// NewConsumer creates a Kafka consumer group reader with default retry and timeout settings.
+// NewConsumer создает консьюмера группы Kafka с настройками ретраев и таймаутов по умолчанию.
 func NewConsumer(brokers []string, topic string, groupID string, handler Handler) *Consumer {
 	reader := kafka.NewReader(kafka.ReaderConfig{
 		Brokers:        brokers,
@@ -53,16 +59,16 @@ func NewConsumer(brokers []string, topic string, groupID string, handler Handler
 	}
 }
 
-// Run запускает бесконечный цикл чтения и обработки событий до отмены ctx.
-// Возвращает nil при штатной остановке (отмена контекста или закрытие ридера).
+// Run starts the fetch loop and worker pool until ctx is canceled or a terminal reader error occurs.
+// Run запускает цикл чтения и пул воркеров до отмены ctx или фатальной ошибки ридера.
 func (c *Consumer) Run(ctx context.Context) error {
 	workers := c.workerCount
 	if workers <= 0 {
 		workers = defaultWorkerCount
 	}
 
-	// Буферизованный канал задач позволяет читающему циклу не простаивать, пока воркеры заняты,
-	// но при этом ограничивает количество задач в обработке в памяти.
+	// Bound in-flight buffered jobs so backpressure applies when workers are saturated.
+	// Ограничиваем буфер задач, чтобы при загрузке воркеров срабатывало backpressure-ограничение.
 	jobs := make(chan consumeJob, workers*2)
 	var wg sync.WaitGroup
 
@@ -102,12 +108,13 @@ func (c *Consumer) Run(ctx context.Context) error {
 			continue
 		}
 
-		// Пытаемся распарсить сырые байты сообщения в структуру events.Envelope.
 		var env events.Envelope
 		if err := json.Unmarshal(msg.Value, &env); err != nil {
 			log.Printf("unmarshal event (topic=%s partition=%d offset=%d): %v",
 				msg.Topic, msg.Partition, msg.Offset, err)
 
+			// Commit malformed payloads so poison messages do not block partition progress.
+			// Коммитим невалидный payload, чтобы «битое» сообщение не заблокировало партицию.
 			if commitErr := c.reader.CommitMessages(ctx, msg); commitErr != nil && !errors.Is(commitErr, context.Canceled) {
 				log.Printf("commit malformed message offset=%d: %v", msg.Offset, commitErr)
 			}
@@ -123,31 +130,28 @@ func (c *Consumer) Run(ctx context.Context) error {
 	}
 }
 
-// runWorker забирает задачи из канала jobs, выполняет их с ретраями и коммитит оффсет.
+// runWorker consumes jobs from jobs, runs handler with retries, and commits offsets.
+// runWorker забирает задачи из jobs, запускает handler с ретраями и коммитит оффсеты.
 func (c *Consumer) runWorker(ctx context.Context, workerID int, jobs <-chan consumeJob) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		// Получаем очередную задачу job и флаг ok (false означает, что канал jobs закрыт)
 		case job, ok := <-jobs:
-			// Канал закрыт в Run: новых задач больше не будет, выходим из воркера
 			if !ok {
 				return
 			}
 
-			// Запускаем обработку события с повторными попытками, backoff и таймаутом на попытку.
 			if err := c.processWithRetry(ctx, job.env); err != nil {
 				if errors.Is(err, context.Canceled) {
 					return
 				}
 
-				// Все попытки ретраев исчерпаны, но событие завершилось обычной ошибкой — пишем лог с деталями.
 				log.Printf("worker=%d: failed to process event_id=%s type=%s order_id=%s after %d attempts: %v",
 					workerID, job.env.EventID, job.env.EventType, job.env.OrderID, c.maxRetries, err)
 
-				// Коммитим оффсет через context.WithoutCancel, чтобы «проблемное» сообщение не блокировало
-				// чтение следующих событий после перезапуска воркера.
+				// Commit even after exhausted retries so a single failing message does not stall the group.
+				// Коммитим оффсет и после исчерпания ретраев, чтобы одно проблемное событие не стопорило группу.
 				if commitErr := c.reader.CommitMessages(ctx, job.msg); commitErr != nil {
 					log.Printf("worker=%d: commit failed message offset=%d: %v", workerID, job.msg.Offset, commitErr)
 				}
@@ -160,8 +164,8 @@ func (c *Consumer) runWorker(ctx context.Context, workerID int, jobs <-chan cons
 	}
 }
 
-// processWithRetry вызывает c.handler до maxRetries раз с нарастающей паузой между попытками.
-// Прерывается сразу, если отменяется переданный контекст ctx.
+// processWithRetry invokes c.handler up to maxRetries times with linear backoff and per-attempt timeout.
+// processWithRetry вызывает c.handler до maxRetries раз с линейным backoff и таймаутом на попытку.
 func (c *Consumer) processWithRetry(ctx context.Context, env events.Envelope) error {
 	var lastErr error
 
@@ -170,13 +174,11 @@ func (c *Consumer) processWithRetry(ctx context.Context, env events.Envelope) er
 			return ctx.Err()
 		}
 
-		// Ограничиваем длительность одной попытки, чтобы зависший вызов не затянул работу.
 		attemptCtx, cancel := context.WithTimeout(ctx, c.attemptTimeout)
 		err := c.handler(attemptCtx, env)
 		cancel()
 
 		if err != nil {
-			// Если отменился сам родительский ctx (остановка сервиса), сразу выходим.
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -205,6 +207,8 @@ func (c *Consumer) processWithRetry(ctx context.Context, env events.Envelope) er
 	return lastErr
 }
 
+// Close closes the underlying Kafka reader.
+// Close закрывает нижележащий Kafka reader.
 func (c *Consumer) Close() error {
 	if c.reader == nil {
 		return nil
