@@ -89,7 +89,7 @@ func getDurationEnv(key string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 
-	if d, err := time.ParseDuration(raw); err != nil {
+	if d, err := time.ParseDuration(raw); err == nil {
 		return d
 	}
 
