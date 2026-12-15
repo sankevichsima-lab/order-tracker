@@ -156,3 +156,31 @@ func TestOrderEventHandler_PublishItemsReservedNilProducer(t *testing.T) {
 		[]inventory.ReservedItem{{ProductID: "prod-1", Quantity: 1}},
 	)
 }
+
+// TestOrderEventHandler_PublishItemsReservedWithProducer проверяет, что при заданном
+// producer функция формирует конверт и корректно обрабатывает ошибку публикации без паники.
+func TestOrderEventHandler_PublishItemsReservedWithProducer(t *testing.T) {
+	prod := events.NewProducer([]string{"127.0.0.1:1"})
+	defer func() {
+		_ = prod.Close()
+	}()
+
+	h := NewOrderEventHandler(nil, nil, prod, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	h.publishItemsReserved(
+		ctx,
+		events.Envelope{
+			EventID:    "evt-pub-ok",
+			EventType:  events.TopicOrderCreated,
+			OrderID:    "ord-pub-ok",
+			OccurredAt: time.Date(2026, time.December, 15, 10, 0, 0, 0, time.UTC),
+		},
+		"deal-42",
+		[]inventory.ReservedItem{
+			{ProductID: "prod-1", Quantity: 2, PriceCents: 1999},
+		},
+	)
+}
