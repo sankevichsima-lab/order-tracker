@@ -32,4 +32,4 @@ jobs:
         run: go build ./...
 
       - name: Build Docker image
-        run: docker build --build-arg SERVICE_NAME=order-service -t order-tracker/order-service:ci .
+        run: docker build -f deployments/Dockerfile --build-arg SERVICE_NAME=order-service -t order-tracker/order-service:ci .
